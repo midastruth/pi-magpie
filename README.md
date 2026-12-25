@@ -113,7 +113,7 @@ magpie gateway-key add "Pi laptop"
 ssh -N -L 3425:127.0.0.1:3425 user@your-vps
 ```
 
-然后在插件中使用 `http://127.0.0.1:3425/v1` 和 gateway key。HTTP 远程地址也可以使用，但插件会警告明文传输风险。
+然后在插件中使用 `http://127.0.0.1:3425/v1` 和 gateway key。HTTP 远程地址也可以使用，但插件默认会警告明文传输风险。若底层链路已由 Tailscale / WireGuard 等加密隧道保障，可在 `~/.pi/agent/magpie.json` 中显式设置 `"suppressInsecureWarning": true`，或设置环境变量 `MAGPIE_SUPPRESS_INSECURE_WARNING=1` 静默该提示。
 
 ## 排错
 

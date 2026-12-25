@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { loadModelCache, saveModelCache } from "./cache.ts";
 import { fetchModels, USER_AGENT, type ChatModel } from "./catalog.ts";
-import { isInsecureRemote, literalApiKey, loadConfig, saveConfig, validateConfig, type Config } from "./config.ts";
+import { isInsecureRemote, literalApiKey, loadConfig, saveConfig, shouldWarnInsecureRemote, validateConfig, type Config } from "./config.ts";
 
 /** Kept separate from the entry point so tests do not need to load Pi's runtime. */
 export async function registerMagpie(pi: ExtensionAPI, configPath: string): Promise<void> {
@@ -74,7 +74,7 @@ export async function registerMagpie(pi: ExtensionAPI, configPath: string): Prom
 
   function notifyConnected(ctx: ExtensionCommandContext) {
     ctx.ui.notify(`Magpie 已连接：${count} 个聊天模型。使用 /model 选择（搜索 magpie）。`, "info");
-    if (current && isInsecureRemote(current)) {
+    if (current && shouldWarnInsecureRemote(current)) {
       ctx.ui.notify("当前远程地址使用 HTTP，密钥和对话将明文传输。公网请使用 HTTPS 或 SSH 隧道。", "warning");
     }
   }
@@ -84,8 +84,11 @@ export async function registerMagpie(pi: ExtensionAPI, configPath: string): Prom
     handler: async (args, ctx) => {
       const command = args.trim() || "status";
       if (command === "status") {
+        const warningNote = current && isInsecureRemote(current) && current.suppressInsecureWarning
+          ? "\n已静默明文 HTTP 警告（suppressInsecureWarning）。"
+          : "";
         ctx.ui.notify(current
-          ? `Magpie：${current.baseUrl}\n已加载 ${count} 个聊天模型。密钥已配置（不显示）。\n缓存更新时间：${updatedAt}\n仅手动刷新：/magpie refresh。${lastError ? `\n最近刷新失败：${lastError}` : ""}`
+          ? `Magpie：${current.baseUrl}\n已加载 ${count} 个聊天模型。密钥已配置（不显示）。\n缓存更新时间：${updatedAt}\n仅手动刷新：/magpie refresh。${warningNote}${lastError ? `\n最近刷新失败：${lastError}` : ""}`
           : lastError ?? startupError ?? "尚未配置 Magpie。运行 /magpie setup。", current ? "info" : "warning");
         return;
       }
@@ -103,14 +106,17 @@ export async function registerMagpie(pi: ExtensionAPI, configPath: string): Prom
         await ctx.waitForIdle();
         if (command === "setup") {
           if (!ctx.hasUI) throw new Error("无交互界面时请设置 MAGPIE_BASE_URL 和 MAGPIE_API_KEY。");
-          if (process.env.MAGPIE_BASE_URL !== undefined || process.env.MAGPIE_API_KEY !== undefined) {
-            throw new Error("环境变量优先于配置文件。请先移除 MAGPIE_BASE_URL / MAGPIE_API_KEY，再运行 setup；或修改变量后重启 Pi。");
+          if (process.env.MAGPIE_BASE_URL !== undefined || process.env.MAGPIE_API_KEY !== undefined || process.env.MAGPIE_SUPPRESS_INSECURE_WARNING !== undefined) {
+            throw new Error("环境变量优先于配置文件。请先移除 MAGPIE_BASE_URL / MAGPIE_API_KEY / MAGPIE_SUPPRESS_INSECURE_WARNING，再运行 setup；或修改变量后重启 Pi。");
           }
           const baseUrl = await ctx.ui.input("Magpie API 地址（根地址或以 /v1 结尾）", current?.baseUrl ?? "https://magpie.example.com");
           if (baseUrl === undefined) return;
           const apiKey = await ctx.ui.input("Magpie gateway key（此输入框不隐藏字符，请勿共享屏幕）");
           if (apiKey === undefined) return;
-          const config = validateConfig({ baseUrl, apiKey });
+          const validated = validateConfig({ baseUrl, apiKey });
+          const config: Config = current?.suppressInsecureWarning && current.baseUrl === validated.baseUrl
+            ? { ...validated, suppressInsecureWarning: true }
+            : validated;
           const models = await fetchModels(config, request.signal);
           // Only persist a configuration after successful authentication/discovery.
           await saveAndInstall(config, models, true);
@@ -132,7 +138,7 @@ export async function registerMagpie(pi: ExtensionAPI, configPath: string): Prom
 
   pi.on("session_start", async (_event, ctx) => {
     if (startupError) ctx.ui.notify(`Magpie：${startupError}\n可使用 /magpie setup 或 /magpie refresh 重试。`, "warning");
-    else if (current && isInsecureRemote(current)) {
+    else if (current && shouldWarnInsecureRemote(current)) {
       ctx.ui.notify("Magpie 远程连接正在使用明文 HTTP，公网请改用 HTTPS 或 SSH 隧道。", "warning");
     }
   });

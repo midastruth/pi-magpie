@@ -6,6 +6,8 @@ export interface Config {
   /** OpenAI-compatible base URL, always ending in /v1. */
   baseUrl: string;
   apiKey: string;
+  /** Suppress remote plaintext HTTP warnings when transport security is handled out-of-band. */
+  suppressInsecureWarning?: boolean;
 }
 
 export function normalizeBaseUrl(value: string): string {
@@ -25,12 +27,27 @@ export function normalizeBaseUrl(value: string): string {
 
 export function validateConfig(value: unknown): Config {
   if (!value || typeof value !== "object") throw new Error("Magpie 配置必须是 JSON 对象。");
-  const { baseUrl, apiKey } = value as Record<string, unknown>;
+  const { baseUrl, apiKey, suppressInsecureWarning } = value as Record<string, unknown>;
   if (typeof baseUrl !== "string" || !baseUrl.trim()) throw new Error("请设置 Magpie baseUrl。");
   if (typeof apiKey !== "string" || !apiKey.trim() || /\s/.test(apiKey.trim())) {
     throw new Error("请设置有效的 Magpie gateway key（不能含空白字符）。");
   }
-  return { baseUrl: normalizeBaseUrl(baseUrl), apiKey: apiKey.trim() };
+  if (suppressInsecureWarning !== undefined && typeof suppressInsecureWarning !== "boolean") {
+    throw new Error("Magpie 配置中的 suppressInsecureWarning 必须是布尔值。");
+  }
+  return {
+    baseUrl: normalizeBaseUrl(baseUrl),
+    apiKey: apiKey.trim(),
+    ...(suppressInsecureWarning ? { suppressInsecureWarning: true } : {}),
+  };
+}
+
+function parseBooleanEnv(name: string, value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "0" || normalized === "false") return false;
+  throw new Error(`${name} 只能设为 true/false 或 1/0。`);
 }
 
 export async function loadConfig(path: string, env: NodeJS.ProcessEnv = process.env): Promise<Config | undefined> {
@@ -56,7 +73,9 @@ export async function loadConfig(path: string, env: NodeJS.ProcessEnv = process.
   const baseUrl = env.MAGPIE_BASE_URL ?? saved.baseUrl;
   const apiKey = env.MAGPIE_API_KEY ?? saved.apiKey;
   if (baseUrl === undefined && apiKey === undefined) return undefined;
-  return validateConfig({ baseUrl, apiKey });
+  const envSuppress = parseBooleanEnv("MAGPIE_SUPPRESS_INSECURE_WARNING", env.MAGPIE_SUPPRESS_INSECURE_WARNING);
+  const suppressInsecureWarning = envSuppress ?? saved.suppressInsecureWarning;
+  return validateConfig({ baseUrl, apiKey, suppressInsecureWarning });
 }
 
 /** Atomic replacement; credentials never go to Pi settings, sessions or model files. */
@@ -81,4 +100,8 @@ export function literalApiKey(key: string): string {
 export function isInsecureRemote(config: Config): boolean {
   const url = new URL(config.baseUrl);
   return url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
+
+export function shouldWarnInsecureRemote(config: Config): boolean {
+  return isInsecureRemote(config) && !config.suppressInsecureWarning;
 }

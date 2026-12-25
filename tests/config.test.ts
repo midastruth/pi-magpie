@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { isInsecureRemote, literalApiKey, loadConfig, normalizeBaseUrl, saveConfig, validateConfig } from "../src/config.ts";
+import { isInsecureRemote, literalApiKey, loadConfig, normalizeBaseUrl, saveConfig, shouldWarnInsecureRemote, validateConfig } from "../src/config.ts";
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "pi-magpie-"));
@@ -67,10 +67,26 @@ test("keys cannot become Pi environment expressions or shell commands", () => {
   assert.equal(literalApiKey("a${HOME}"), "a$${HOME}");
 });
 
-test("only remote HTTP gets a plaintext warning", () => {
+test("only remote HTTP gets a plaintext warning unless explicitly suppressed", async (t) => {
   for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
     assert.equal(isInsecureRemote({ baseUrl: `http://${host}:3425/v1`, apiKey: "k" }), false);
+    assert.equal(shouldWarnInsecureRemote({ baseUrl: `http://${host}:3425/v1`, apiKey: "k" }), false);
   }
   assert.equal(isInsecureRemote({ baseUrl: "https://remote/v1", apiKey: "k" }), false);
+  assert.equal(shouldWarnInsecureRemote({ baseUrl: "https://remote/v1", apiKey: "k" }), false);
   assert.equal(isInsecureRemote({ baseUrl: "http://remote/v1", apiKey: "k" }), true);
+  assert.equal(shouldWarnInsecureRemote({ baseUrl: "http://remote/v1", apiKey: "k" }), true);
+  assert.equal(isInsecureRemote({ baseUrl: "http://remote/v1", apiKey: "k", suppressInsecureWarning: true }), true);
+  assert.equal(shouldWarnInsecureRemote({ baseUrl: "http://remote/v1", apiKey: "k", suppressInsecureWarning: true }), false);
+
+  const path = await fixture(t);
+  await saveConfig(path, { baseUrl: "http://remote", apiKey: "k", suppressInsecureWarning: true });
+  assert.deepEqual(await loadConfig(path, {}), { baseUrl: "http://remote/v1", apiKey: "k", suppressInsecureWarning: true });
+  assert.deepEqual(await loadConfig(path, { MAGPIE_SUPPRESS_INSECURE_WARNING: "false" }), { baseUrl: "http://remote/v1", apiKey: "k" });
+  assert.deepEqual(
+    await loadConfig(path, { MAGPIE_BASE_URL: "http://env", MAGPIE_API_KEY: "k", MAGPIE_SUPPRESS_INSECURE_WARNING: "1" }),
+    { baseUrl: "http://env/v1", apiKey: "k", suppressInsecureWarning: true },
+  );
+  assert.throws(() => validateConfig({ baseUrl: "http://remote", apiKey: "k", suppressInsecureWarning: "true" }), /布尔值/);
+  await assert.rejects(loadConfig(path, { MAGPIE_SUPPRESS_INSECURE_WARNING: "yes" }), /MAGPIE_SUPPRESS_INSECURE_WARNING/);
 });

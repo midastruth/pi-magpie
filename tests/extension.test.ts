@@ -19,17 +19,24 @@ async function fixture(t: TestContext, realRuntime = false) {
     modelsStorePath: join(dir, "models-cache.json"), refreshOnCreate: false,
   }) : undefined;
   // Each test file runs in an isolated process; tests here run sequentially.
-  const previous = { url: process.env.MAGPIE_BASE_URL, key: process.env.MAGPIE_API_KEY };
+  const previous = {
+    url: process.env.MAGPIE_BASE_URL,
+    key: process.env.MAGPIE_API_KEY,
+    suppress: process.env.MAGPIE_SUPPRESS_INSECURE_WARNING,
+  };
   delete process.env.MAGPIE_BASE_URL;
   delete process.env.MAGPIE_API_KEY;
+  delete process.env.MAGPIE_SUPPRESS_INSECURE_WARNING;
   t.after(() => {
     if (previous.url !== undefined) process.env.MAGPIE_BASE_URL = previous.url; else delete process.env.MAGPIE_BASE_URL;
     if (previous.key !== undefined) process.env.MAGPIE_API_KEY = previous.key; else delete process.env.MAGPIE_API_KEY;
+    if (previous.suppress !== undefined) process.env.MAGPIE_SUPPRESS_INSECURE_WARNING = previous.suppress; else delete process.env.MAGPIE_SUPPRESS_INSECURE_WARNING;
   });
   let handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
   const providers: { name: string; config: ProviderConfig }[] = [];
   const notices: string[] = [];
   const inputs: (string | undefined)[] = [];
+  const start: ((event: unknown, ctx: ExtensionCommandContext) => Promise<void>)[] = [];
   const shutdown: (() => Promise<void>)[] = [];
   const pi = {
     registerCommand: (name: string, config: { handler: typeof handler }) => { assert.equal(name, "magpie"); handler = config.handler; },
@@ -38,14 +45,21 @@ async function fixture(t: TestContext, realRuntime = false) {
       runtime?.registerProvider(name, config);
     },
     unregisterProvider: (name: string) => { runtime?.unregisterProvider(name); },
-    on: (event: string, handler: () => Promise<void>) => { if (event === "session_shutdown") shutdown.push(handler); },
+    on: (event: string, listener: (...args: any[]) => Promise<void>) => {
+      if (event === "session_start") start.push(listener);
+      if (event === "session_shutdown") shutdown.push(listener);
+    },
   } as unknown as ExtensionAPI;
   const ctx = {
     hasUI: true,
     waitForIdle: async () => {},
     ui: { notify: (message: string) => notices.push(message), input: async () => inputs.shift() },
   } as unknown as ExtensionCommandContext;
-  return { path: join(dir, "magpie.json"), cachePath: join(dir, "magpie-models.json"), runtime, providers, notices, inputs, pi, ctx, shutdown, run: (args: string) => handler(args, ctx) };
+  return {
+    path: join(dir, "magpie.json"), cachePath: join(dir, "magpie-models.json"),
+    runtime, providers, notices, inputs, pi, ctx, start, shutdown,
+    run: (args: string) => handler(args, ctx),
+  };
 }
 
 test("unconfigured plugin installs no provider and offers setup", async (t) => {
@@ -303,4 +317,48 @@ test("failed first setup removes newly saved config when the cache destination i
   assert.match(f.notices.at(-1)!, /无法保存/);
   await assert.rejects(readFile(f.path), { code: "ENOENT" });
   assert.equal(f.providers.length, 0);
+});
+
+test("suppressInsecureWarning silences remote HTTP warnings on startup and notes it in status", async (t) => {
+  const f = await fixture(t);
+  const models = parseCatalog({ data: [{ id: "vendor/chat" }] });
+  const unsuppressed = { baseUrl: "http://100.64.0.10:3425/v1", apiKey: "k" };
+  await saveConfig(f.path, unsuppressed);
+  await saveModelCache(f.cachePath, unsuppressed, { updatedAt: new Date().toISOString(), models });
+  await registerMagpie(f.pi, f.path);
+  await f.start.at(-1)!({}, f.ctx);
+  assert.match(f.notices.at(-1)!, /明文 HTTP/);
+
+  const suppressed = { ...unsuppressed, suppressInsecureWarning: true };
+  await saveConfig(f.path, suppressed);
+  await registerMagpie(f.pi, f.path);
+  const beforeStart = f.notices.length;
+  await f.start.at(-1)!({}, f.ctx);
+  assert.equal(f.notices.length, beforeStart);
+  await f.run("status");
+  assert.match(f.notices.at(-1)!, /suppressInsecureWarning/);
+
+  process.env.MAGPIE_SUPPRESS_INSECURE_WARNING = "1";
+  await f.run("setup");
+  assert.match(f.notices.at(-1)!, /环境变量/);
+  delete process.env.MAGPIE_SUPPRESS_INSECURE_WARNING;
+});
+
+test("setup preserves suppressInsecureWarning only when baseUrl is unchanged", async (t) => {
+  const f = await fixture(t);
+  const baseUrl = await serve(t, (_req, res) => res.end(JSON.stringify({ data: [{ id: "vendor/chat" }] })));
+  const otherBaseUrl = await serve(t, (_req, res) => res.end(JSON.stringify({ data: [{ id: "vendor/chat" }] })));
+  const models = parseCatalog({ data: [{ id: "vendor/chat" }] });
+  const initial = { baseUrl, apiKey: "k1", suppressInsecureWarning: true };
+  await saveConfig(f.path, initial);
+  await saveModelCache(f.cachePath, initial, { updatedAt: new Date().toISOString(), models });
+  await registerMagpie(f.pi, f.path);
+
+  f.inputs.push(baseUrl, "k2");
+  await f.run("setup");
+  assert.equal(JSON.parse(await readFile(f.path, "utf8")).suppressInsecureWarning, true);
+
+  f.inputs.push(otherBaseUrl, "k3");
+  await f.run("setup");
+  assert.equal(JSON.parse(await readFile(f.path, "utf8")).suppressInsecureWarning, undefined);
 });
